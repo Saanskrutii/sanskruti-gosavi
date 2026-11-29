@@ -82,7 +82,6 @@ GHI_NIGHTTIME_TOLERANCE = 5.0  # W/m² — small tolerance for near-zero sensor 
 CLOCK_OFFSET_THRESHOLD_S = 60   # seconds — initial GPS clock screening threshold
 
 CONSTANT_RUN_MINUTES = 90   # minutes — flag if a channel is stuck for >= this duration
-CONSTANT_RUN_RECORDS = CONSTANT_RUN_MINUTES // 10   # records (at 10-min interval)
 
 
 # ---------------------------------------------------------------------------
@@ -400,20 +399,30 @@ def extract_local_hour(text: str) -> Optional[int]:
 # FILE DISCOVERY
 # ---------------------------------------------------------------------------
 
-def discover_files(pack_path: str):
+def discover_files(pack_path: str, station_ids: list = None):
     """
     Discover all required files in the data pack.
 
     Supports both flat layout (all files in root) and nested layout
     (data/ for CSVs, gps/ for NMEA files).
 
+    If `station_ids` is provided (a list of canonical IDs from stations.csv),
+    matching is done case-insensitively against those IDs. The canonical
+    spelling from stations.csv is used in all returned dictionaries.
+    Files whose stems do not match any station ID are reported as unexpected.
+
+    If `station_ids` is None (pre-metadata discovery is not supported — this
+    function should always be called with station_ids after metadata is loaded).
+
+    Ambiguous metadata IDs that differ only by case are detected and reported.
+
     Returns a dict:
         {
           'stations_csv': path or None,
           'readme': path or None,
           'maintenance_log': path or None,
-          'weather_files': {station_id: path, ...},
-          'gps_files': {station_id: path, ...},
+          'weather_files': {canonical_station_id: path, ...},
+          'gps_files': {canonical_station_id: path, ...},
           'unexpected_files': [path, ...],
         }
     """
@@ -427,6 +436,9 @@ def discover_files(pack_path: str):
         "unexpected_files": [],
     }
 
+    # Anchor file stems (uppercase) to never treat as station data files
+    ANCHOR_STEMS = {"STATIONS", "README", "MAINTENANCE_LOG", "FLAGS"}
+
     # --- Locate anchor files ---
     for candidate in pack.glob("stations.csv"):
         result["stations_csv"] = str(candidate)
@@ -435,45 +447,82 @@ def discover_files(pack_path: str):
     for candidate in pack.glob("maintenance_log.md"):
         result["maintenance_log"] = str(candidate)
 
+    # Build a lookup: uppercase(id) -> canonical_id, for case-insensitive matching.
+    # Detect ambiguous IDs that differ only by case.
+    if station_ids is not None:
+        upper_to_canonical = {}
+        for cid in station_ids:
+            upper = str(cid).strip().upper()
+            if upper in upper_to_canonical:
+                result["unexpected_files"].append(
+                    f"[AMBIGUOUS_METADATA_ID] '{upper_to_canonical[upper]}' and '{cid}' "
+                    "differ only by case in stations.csv; file matching is ambiguous."
+                )
+            else:
+                upper_to_canonical[upper] = str(cid).strip()
+    else:
+        upper_to_canonical = {}  # empty — every file will be unexpected
+
+    WEATHER_EXTS = {".csv", ".xlsx"}
+    GPS_EXTS = {".nmea"}
+
     # --- Locate weather files (CSV or XLSX) ---
-    # Nested: data/Sxx.csv  or  data/Sxx.xlsx
-    # Flat:   Sxx.csv  or  Sxx.xlsx (at root)
-    # Accept any alphanumeric station ID (letters + digits), not just S-prefixed.
-    # This allows station IDs like T01, WS001, A1, etc.
+    # Nested (data/) searched before flat (root); within each dir sorted for determinism.
     weather_dirs = [pack / "data", pack]
     for d in weather_dirs:
         if not d.is_dir():
             continue
-        for ext in ("*.csv", "*.xlsx"):
-            for f in d.glob(ext):
-                name = f.stem.upper()
-                # Exclude known metadata files (stations.csv, README.csv, etc.)
-                skip_names = {"STATIONS", "README", "MAINTENANCE_LOG", "FLAGS"}
-                if name in skip_names:
+        for f in sorted(d.iterdir()):
+            if f.is_dir():
+                continue
+            upper_stem = f.stem.upper()
+            ext = f.suffix.lower()
+
+            if upper_stem in ANCHOR_STEMS:
+                continue
+
+            if ext in WEATHER_EXTS:
+                if upper_stem not in upper_to_canonical:
+                    # No matching metadata entry — unexpected (both nested and flat layouts)
+                    result["unexpected_files"].append(str(f))
                     continue
-                # Accept any file whose stem looks like a station ID:
-                # one or more letters, optionally followed by digits (e.g. S01, T01, WS001, A1)
-                if re.match(r"^[A-Z]{1,4}\d+$", name) or re.match(r"^[A-Z]\d+$", name):
-                    sid = name
-                    if sid not in result["weather_files"]:
-                        result["weather_files"][sid] = str(f)
-                    else:
-                        # Duplicate candidate — flag as unexpected
-                        result["unexpected_files"].append(str(f))
+                canonical = upper_to_canonical[upper_stem]
+                if canonical not in result["weather_files"]:
+                    result["weather_files"][canonical] = str(f)
+                else:
+                    # Duplicate file for the same station
+                    result["unexpected_files"].append(str(f))
+            else:
+                # Unsupported extension inside the data/ subdirectory
+                if d == pack / "data":
+                    result["unexpected_files"].append(str(f))
 
     # --- Locate GPS NMEA files ---
     gps_dirs = [pack / "gps", pack]
     for d in gps_dirs:
         if not d.is_dir():
             continue
-        for f in d.glob("*.nmea"):
-            name = f.stem.upper()
-            # Same liberal matching as weather files — accept any letter+digit station ID
-            if re.match(r"^[A-Z]{1,4}\d+$", name) or re.match(r"^[A-Z]\d+$", name):
-                sid = name
-                if sid not in result["gps_files"]:
-                    result["gps_files"][sid] = str(f)
+        for f in sorted(d.iterdir()):
+            if f.is_dir():
+                continue
+            upper_stem = f.stem.upper()
+            ext = f.suffix.lower()
+
+            if upper_stem in ANCHOR_STEMS:
+                continue
+
+            if ext in GPS_EXTS:
+                if upper_stem not in upper_to_canonical:
+                    # No matching metadata entry — unexpected (both nested and flat layouts)
+                    result["unexpected_files"].append(str(f))
+                    continue
+                canonical = upper_to_canonical[upper_stem]
+                if canonical not in result["gps_files"]:
+                    result["gps_files"][canonical] = str(f)
                 else:
+                    result["unexpected_files"].append(str(f))
+            else:
+                if d == pack / "gps":
                     result["unexpected_files"].append(str(f))
 
     return result
@@ -482,6 +531,21 @@ def discover_files(pack_path: str):
 # ---------------------------------------------------------------------------
 # METADATA VALIDATION
 # ---------------------------------------------------------------------------
+
+def _parse_logger_interval(raw_value) -> Optional[int]:
+    """
+    Parse logger_interval_min as a finite, positive, whole-number minute interval.
+    Returns an int on success, or None if missing/non-numeric/non-finite/fractional/<=0.
+    """
+    raw_str = str(raw_value if raw_value is not None else "").strip()
+    try:
+        parsed = float(raw_str)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0 or not parsed.is_integer():
+        return None
+    return int(parsed)
+
 
 def load_station_metadata(stations_csv_path: str) -> Optional[pd.DataFrame]:
     """
@@ -520,6 +584,23 @@ def load_station_metadata(stations_csv_path: str) -> Optional[pd.DataFrame]:
                  "exclude",
                  f"Required metadata columns are absent: {missing_cols}. "
                  "Some checks cannot be performed.")
+
+    # --- Blank / missing station IDs ---
+    # Must run before duplicate-ID and per-row checks so that rows without an
+    # identifiable station_id are dropped early and do not pollute downstream logic.
+    if "station_id" in df.columns:
+        # A station_id is blank when it is NaN (pandas reads missing cells as NaN)
+        # or when its string representation strips to an empty string.
+        blank_mask = df["station_id"].isna() | (df["station_id"].astype(str).str.strip() == "")
+        blank_rows = (df.index[blank_mask] + 2).tolist()  # +2: 1-based + header row
+        if blank_rows:
+            add_flag("all", "metadata", None, None,
+                     f"Blank station_id in stations.csv rows: {blank_rows}",
+                     "exclude",
+                     f"Row(s) {blank_rows} in stations.csv have an empty or missing "
+                     "station_id and cannot be matched to weather/GPS files; "
+                     "these rows are excluded from processing.")
+            df = df[~blank_mask].reset_index(drop=True)
 
     # --- Duplicate station IDs ---
     if "station_id" in df.columns:
@@ -587,16 +668,18 @@ def load_station_metadata(stations_csv_path: str) -> Optional[pd.DataFrame]:
                      f"Could not parse installed date '{row.get('installed', '')}'; "
                      "coverage-start checks may be inaccurate.")
 
-        # Logger interval
-        try:
-            interval = int(float(str(row["logger_interval_min"]).strip()))
-            if interval <= 0:
-                raise ValueError
-        except (ValueError, KeyError):
-            add_flag(sid, "metadata", None, None,
-                     "Logger interval invalid",
-                     "keep",
-                     "logger_interval_min is missing or non-positive; timestamp gap checks will default to 10 minutes.")
+        # Logger interval: must be numeric, finite, positive, whole-number minutes
+        raw_interval = str(row.get("logger_interval_min", "")).strip()
+        if _parse_logger_interval(raw_interval) is None:
+            add_flag(
+                sid, "metadata", None, None,
+                "Logger interval missing or invalid",
+                "keep",
+                f"logger_interval_min value '{raw_interval}' is missing, non-numeric, "
+                "non-finite, fractional, or non-positive; interval-dependent checks "
+                "(missing intervals, coverage, constant runs, and single-interval "
+                "temperature jumps) cannot be performed."
+            )
 
     return df
 
@@ -659,9 +742,9 @@ def validate_weather_schema(df: pd.DataFrame, station_id: str) -> bool:
 def check_timestamps(
     df: pd.DataFrame,
     station_id: str,
-    logger_interval_min: int,
-    pack_start: datetime,
-    pack_end: datetime,
+    logger_interval_min: Optional[int],
+    pack_start: Optional[datetime],
+    pack_end: Optional[datetime],
     installed: Optional[datetime],
 ) -> pd.DataFrame:
     """
@@ -777,6 +860,14 @@ def check_timestamps(
                      f"to {ts_end.strftime('%Y-%m-%d %H:%M')} are excluded.")
 
     # --- D & E. Missing intervals and unexpected gaps ---
+    # Skip interval-based gap and coverage checks if logger_interval_min is unknown
+    if logger_interval_min is None or logger_interval_min <= 0:
+        log.warning(
+            f"{station_id}: logger_interval_min is unknown/invalid; "
+            "skipping missing-interval, unexpected-gap, and coverage checks."
+        )
+        return df
+
     # Use deduplicated, sorted timestamps
     dedup = sorted_valid.drop_duplicates(subset=["ts"]).sort_values("ts")
     ts_sorted = dedup["ts"].tolist()
@@ -855,6 +946,13 @@ def check_timestamps(
                  f"to {(missing_end + interval).strftime('%Y-%m-%d %H:%M')}.")
 
     # --- F. Coverage at beginning and end ---
+    if pack_start is None or pack_end is None:
+        log.warning(
+            f"{station_id}: pack period is unavailable; "
+            "skipping coverage-boundary checks."
+        )
+        return df
+
     # Determine when this station should start sending data
     expected_start = pack_start
     if installed is not None and installed > pack_start:
@@ -1183,6 +1281,7 @@ def _flag_outliers_iqr(
     physical_max: Optional[float] = None,
     maint_entries=None,
     maint_channels=None,
+    interval_min: Optional[int] = None,
 ):
     """
     Flag contiguous runs of station-specific outliers (IQR fence).
@@ -1201,14 +1300,16 @@ def _flag_outliers_iqr(
         _flag_runs(impossible, station_id, channel,
                    f"Physically impossible {channel} (below {physical_min})",
                    "exclude",
-                   f"Values below {physical_min} are physically impossible for {channel}.")
+                   f"Values below {physical_min} are physically impossible for {channel}.",
+                   interval_min=interval_min)
 
     if physical_max is not None:
         impossible = series[series > physical_max]
         _flag_runs(impossible, station_id, channel,
                    f"Physically impossible {channel} (above {physical_max})",
                    "exclude",
-                   f"Values above {physical_max} are physically impossible for {channel}.")
+                   f"Values above {physical_max} are physically impossible for {channel}.",
+                   interval_min=interval_min)
 
     # Second pass: station-specific outliers
     outliers = series[(series < lower) | (series > upper)]
@@ -1227,11 +1328,13 @@ def _flag_outliers_iqr(
                f"Value(s) are outside the station-specific IQR fence "
                f"(lower={lower:.1f}, upper={upper:.1f}). "
                "These are statistically unusual but physically possible; "
-               "retained pending further investigation.")
+               "retained pending further investigation.",
+               interval_min=interval_min)
 
 
 def _flag_runs(series: pd.Series, station_id: str, channel: str,
-               issue: str, action: str, note: str):
+               issue: str, action: str, note: str,
+               interval_min: Optional[int] = None):
     """
     Group a series of flagged timestamps into contiguous runs and emit one flag per run.
     Uses _group_consecutive_timestamps to properly identify contiguous blocks.
@@ -1242,26 +1345,48 @@ def _flag_runs(series: pd.Series, station_id: str, channel: str,
     if not idx:
         return
 
-    runs = _group_consecutive_timestamps(idx)
+    runs = _group_consecutive_timestamps(idx, interval_min)
     for start, end, count in runs:
         add_flag(station_id, channel, start, end, issue, action, note)
 
 
-def _find_constant_runs(series: pd.Series, min_records: int) -> list:
+def _find_constant_runs(
+    series: pd.Series,
+    interval_min: Optional[int],
+    min_duration_min: int = CONSTANT_RUN_MINUTES,
+) -> list:
     """
-    Find runs of identical consecutive values lasting at least min_records records.
+    Find runs of identical consecutive values lasting at least min_duration_min
+    minutes, given the station's expected logging interval (interval_min).
+
+    Timestamp continuity is checked so that identical readings separated by a
+    missing-data gap (> interval_min + 0.5 min) are not merged into one run.
+
     Returns list of (start_ts, end_ts, value, count).
     """
+    if interval_min is None or interval_min <= 0 or series.empty:
+        return []
+
+    # Calculate minimum consecutive readings dynamically from the station interval.
+    # At least 2 readings are required so a single observation is never flagged.
+    min_records = max(2, math.ceil(min_duration_min / interval_min))
+
     runs = []
     if len(series) < min_records:
         return runs
 
     vals = series.values
     idx = series.index.tolist()
+    max_gap_min = interval_min + 0.5  # small tolerance for timestamp rounding
+
     i = 0
     while i < len(vals):
-        j = i
+        j = i + 1
         while j < len(vals) and vals[j] == vals[i]:
+            # Break the run if there is a missing-data gap between consecutive rows
+            gap_min = (idx[j] - idx[j - 1]).total_seconds() / 60.0
+            if gap_min > max_gap_min:
+                break
             j += 1
         if j - i >= min_records:
             runs.append((idx[i], idx[j - 1], vals[i], j - i))
@@ -1273,7 +1398,12 @@ def _find_constant_runs(series: pd.Series, min_records: int) -> list:
 # CHANNEL CHECKS
 # ---------------------------------------------------------------------------
 
-def check_temperature(series: pd.Series, station_id: str, maint_entries: list):
+def check_temperature(
+    series: pd.Series,
+    station_id: str,
+    maint_entries: list,
+    interval_min: Optional[int],
+):
     """
     Temperature channel checks.
     series: pd.Series indexed by UTC datetime, values are numeric temp_c.
@@ -1302,7 +1432,7 @@ def check_temperature(series: pd.Series, station_id: str, maint_entries: list):
             continue
         idx = grp.index.tolist()
         # Group into consecutive runs
-        runs = _group_consecutive_timestamps(idx)
+        runs = _group_consecutive_timestamps(idx, interval_min)
         for start, end, count in runs:
             is_low = float(grp.iloc[0]) < TEMP_PHYSICAL_MIN  # check first value in group
             bound = TEMP_PHYSICAL_MIN if is_low else TEMP_PHYSICAL_MAX
@@ -1324,7 +1454,7 @@ def check_temperature(series: pd.Series, station_id: str, maint_entries: list):
     outliers = valid_range[(valid_range < lower_fence) | (valid_range > upper_fence)]
     if not outliers.empty:
         idx = outliers.index.tolist()
-        runs = _group_consecutive_timestamps(idx)
+        runs = _group_consecutive_timestamps(idx, interval_min)
         for start, end, count in runs:
             add_flag(station_id, "temp_c", start, end,
                      f"Station-specific temperature outlier",
@@ -1334,23 +1464,24 @@ def check_temperature(series: pd.Series, station_id: str, maint_entries: list):
                      f"Station median: {median:.1f}°C, IQR: {iqr:.1f}°C. "
                      "Retained pending cross-channel and maintenance investigation.")
 
-    # --- Constant temperature runs (>= 60 min) ---
-    runs = _find_constant_runs(series, CONSTANT_RUN_RECORDS)
-    for start, end, val, count in runs:
-        duration_min = count * 10
-        # Look at surrounding records for context
-        maint_note = _maintenance_context(maint_entries, start, end, ["radiation shield", "logger", "battery"])
-        add_flag(station_id, "temp_c", start, end,
-                 f"Constant temperature {val}°C for {duration_min} min",
-                 "keep",
-                 f"Temperature remained exactly {val}°C for {count} consecutive records "
-                 f"({duration_min} min). "
-                 f"This may indicate sensor saturation or logger freeze. "
-                 f"{maint_note} Retained pending further investigation.")
+    # --- Constant temperature runs (>= CONSTANT_RUN_MINUTES) ---
+    if interval_min is not None and interval_min > 0:
+        runs = _find_constant_runs(series, interval_min)
+        for start, end, val, count in runs:
+            duration_min = count * interval_min
+            # Look at surrounding records for context
+            maint_note = _maintenance_context(maint_entries, start, end, ["radiation shield", "logger", "battery"])
+            add_flag(station_id, "temp_c", start, end,
+                     f"Constant temperature {val}°C for {duration_min} min",
+                     "keep",
+                     f"Temperature remained exactly {val}°C for {count} consecutive records "
+                     f"({duration_min} min at {interval_min}-min interval). "
+                     f"This may indicate sensor saturation or logger freeze. "
+                     f"{maint_note} Retained pending further investigation.")
 
     # --- Sudden large changes ---
     # Compare each value to the previous one; flag single-step jumps
-    if len(series) >= 10:
+    if interval_min is not None and interval_min > 0 and len(series) >= 10:
         vals = series.values
         idx_list = series.index.tolist()
         diffs_abs = [abs(float(vals[i]) - float(vals[i-1])) for i in range(1, len(vals))]
@@ -1363,15 +1494,20 @@ def check_temperature(series: pd.Series, station_id: str, maint_entries: list):
         sudden_threshold = max(np.median(diff_arr) + 5 * diff_iqr_v, 5.0)
 
         for i, d in enumerate(diffs_abs):
+            ts = idx_list[i + 1]
+            prev_ts = idx_list[i]
+            # Only classify as a single-interval change if readings are adjacent in time
+            gap_min = (ts - prev_ts).total_seconds() / 60.0
+            if gap_min > interval_min + 0.5:
+                continue
+
             if d > sudden_threshold:
-                ts = idx_list[i + 1]
-                prev_ts = idx_list[i]
                 prev_val = float(vals[i])
                 curr_val = float(vals[i + 1])
                 add_flag(station_id, "temp_c", ts, ts,
                          f"Sudden temperature change ({d:.1f}°C in one interval)",
                          "keep",
-                         f"Temperature changed by {d:.1f}°C in one 10-min interval "
+                         f"Temperature changed by {d:.1f}°C in one {interval_min}-min interval "
                          f"({prev_val:.1f}→{curr_val:.1f}°C, "
                          f"{prev_ts.strftime('%Y-%m-%d %H:%M')} → "
                          f"{ts.strftime('%Y-%m-%d %H:%M')}). "
@@ -1379,7 +1515,12 @@ def check_temperature(series: pd.Series, station_id: str, maint_entries: list):
                          "Retained; a genuine weather event is possible.")
 
 
-def check_humidity(series: pd.Series, station_id: str, maint_entries: list):
+def check_humidity(
+    series: pd.Series,
+    station_id: str,
+    maint_entries: list,
+    interval_min: Optional[int],
+):
     """
     Relative humidity channel checks.
     """
@@ -1416,7 +1557,7 @@ def check_humidity(series: pd.Series, station_id: str, maint_entries: list):
         outliers = valid[(valid < lower_fence) | (valid > upper_fence)]
         if not outliers.empty:
             idx = outliers.index.tolist()
-            runs = _group_consecutive_timestamps(idx)
+            runs = _group_consecutive_timestamps(idx, interval_min)
             for start, end, count in runs:
                 add_flag(station_id, "rh_pct", start, end,
                          "Station-specific humidity outlier",
@@ -1426,20 +1567,29 @@ def check_humidity(series: pd.Series, station_id: str, maint_entries: list):
                          f"Station median: {median:.0f}%, IQR: {iqr:.0f}%. Retained for investigation.")
 
     # --- Constant runs ---
-    runs = _find_constant_runs(valid, CONSTANT_RUN_RECORDS) if not valid.empty else []
+    runs = (
+        _find_constant_runs(valid, interval_min)
+        if (interval_min is not None and interval_min > 0 and not valid.empty)
+        else []
+    )
     for start, end, val, count in runs:
-        duration_min = count * 10
+        duration_min = count * interval_min
         maint_note = _maintenance_context(maint_entries, start, end, ["humidity", "sensor"])
         add_flag(station_id, "rh_pct", start, end,
                  f"Constant humidity {val:.0f}% for {duration_min} min",
                  "keep",
                  f"Humidity remained exactly {val:.0f}% for {count} consecutive records "
-                 f"({duration_min} min). {maint_note} "
+                 f"({duration_min} min at {interval_min}-min interval). {maint_note} "
                  "Retained pending investigation.")
 
 
-def check_pressure(series: pd.Series, station_id: str, elevation_m: float,
-                   maint_entries: list):
+def check_pressure(
+    series: pd.Series,
+    station_id: str,
+    elevation_m: float,
+    maint_entries: list,
+    interval_min: Optional[int],
+):
     """
     Pressure channel checks.
     Pressure is station pressure (not sea-level), so we do NOT apply sea-level limits directly.
@@ -1463,7 +1613,7 @@ def check_pressure(series: pd.Series, station_id: str, elevation_m: float,
     impossible = series[(series <= 0) | (series < phys_min) | (series > phys_max)]
     if not impossible.empty:
         idx = impossible.index.tolist()
-        runs = _group_consecutive_timestamps(idx)
+        runs = _group_consecutive_timestamps(idx, interval_min)
         for start, end, count in runs:
             add_flag(station_id, "pressure_hpa", start, end,
                      "Pressure outside physically plausible range for station elevation",
@@ -1482,7 +1632,7 @@ def check_pressure(series: pd.Series, station_id: str, elevation_m: float,
         outliers = valid[(valid < lower_fence) | (valid > upper_fence)]
         if not outliers.empty:
             idx = outliers.index.tolist()
-            runs = _group_consecutive_timestamps(idx)
+            runs = _group_consecutive_timestamps(idx, interval_min)
             for start, end, count in runs:
                 add_flag(station_id, "pressure_hpa", start, end,
                          "Station-specific pressure outlier",
@@ -1495,14 +1645,18 @@ def check_pressure(series: pd.Series, station_id: str, elevation_m: float,
     _check_pressure_step(valid, station_id, maint_entries)
 
     # --- Constant runs ---
-    runs = _find_constant_runs(valid, CONSTANT_RUN_RECORDS) if not valid.empty else []
+    runs = (
+        _find_constant_runs(valid, interval_min)
+        if (interval_min is not None and interval_min > 0 and not valid.empty)
+        else []
+    )
     for start, end, val, count in runs:
-        duration_min = count * 10
+        duration_min = count * interval_min
         add_flag(station_id, "pressure_hpa", start, end,
                  f"Constant pressure {val:.1f} hPa for {duration_min} min",
                  "keep",
                  f"Pressure remained exactly {val:.1f} hPa for {count} consecutive records "
-                 f"({duration_min} min). May indicate sensor freeze or logger issue. Retained.")
+                 f"({duration_min} min at {interval_min}-min interval). May indicate sensor freeze or logger issue. Retained.")
 
 
 def _check_pressure_step(series: pd.Series, station_id: str, maint_entries: list):
@@ -1592,8 +1746,13 @@ def _check_pressure_step(series: pd.Series, station_id: str, maint_entries: list
             reported_steps.add(near_ts)
 
 
-def check_wind(series_speed: pd.Series, series_dir: pd.Series,
-               station_id: str, maint_entries: list):
+def check_wind(
+    series_speed: pd.Series,
+    series_dir: pd.Series,
+    station_id: str,
+    maint_entries: list,
+    interval_min: Optional[int],
+):
     """
     Wind speed and direction checks.
     """
@@ -1604,7 +1763,7 @@ def check_wind(series_speed: pd.Series, series_dir: pd.Series,
     neg = series_speed[series_speed < 0]
     if not neg.empty:
         idx = neg.index.tolist()
-        runs = _group_consecutive_timestamps(idx)
+        runs = _group_consecutive_timestamps(idx, interval_min)
         for start, end, count in runs:
             add_flag(station_id, "wind_kmh", start, end,
                      "Negative wind speed",
@@ -1621,7 +1780,7 @@ def check_wind(series_speed: pd.Series, series_dir: pd.Series,
         outliers = valid_speed[valid_speed > upper_fence]
         if not outliers.empty:
             idx = outliers.index.tolist()
-            runs = _group_consecutive_timestamps(idx)
+            runs = _group_consecutive_timestamps(idx, interval_min)
             for start, end, count in runs:
                 add_flag(station_id, "wind_kmh", start, end,
                          "Station-specific wind speed outlier",
@@ -1631,16 +1790,21 @@ def check_wind(series_speed: pd.Series, series_dir: pd.Series,
                          "These are high but physically possible wind speeds; retained.")
 
     # --- Constant wind speed (not at zero) ---
-    runs = _find_constant_runs(valid_speed, CONSTANT_RUN_RECORDS) if not valid_speed.empty else []
+    runs = (
+        _find_constant_runs(valid_speed, interval_min)
+        if (interval_min is not None and interval_min > 0 and not valid_speed.empty)
+        else []
+    )
     for start, end, val, count in runs:
         if val == 0.0:
             continue  # Zero wind speed is valid and common; do not flag
-        duration_min = count * 10
+        duration_min = count * interval_min
         maint_note = _maintenance_context(maint_entries, start, end, ["anemometer", "wind"])
         add_flag(station_id, "wind_kmh", start, end,
                  f"Constant non-zero wind speed {val:.1f} km/h for {duration_min} min",
                  "keep",
-                 f"Wind speed remained exactly {val:.1f} km/h for {count} records ({duration_min} min). "
+                 f"Wind speed remained exactly {val:.1f} km/h for {count} records "
+                 f"({duration_min} min at {interval_min}-min interval). "
                  f"{maint_note} May indicate anemometer issue. Retained pending investigation.")
 
     # --- Wind direction checks ---
@@ -1651,7 +1815,7 @@ def check_wind(series_speed: pd.Series, series_dir: pd.Series,
     bad_dir = series_dir[(series_dir < 0) | (series_dir > 360)]
     if not bad_dir.empty:
         idx = bad_dir.index.tolist()
-        runs = _group_consecutive_timestamps(idx)
+        runs = _group_consecutive_timestamps(idx, interval_min)
         for start, end, count in runs:
             add_flag(station_id, "wind_dir_deg", start, end,
                      "Wind direction out of range [0, 360]",
@@ -1675,7 +1839,7 @@ def check_wind(series_speed: pd.Series, series_dir: pd.Series,
             sudden_dirs = dir_diffs[dir_diffs > sudden_dir_threshold]
             if not sudden_dirs.empty:
                 idx = sudden_dirs.index.tolist()
-                runs = _group_consecutive_timestamps(idx)
+                runs = _group_consecutive_timestamps(idx, interval_min)
                 for start, end, count in runs:
                     add_flag(station_id, "wind_dir_deg", start, end,
                              "Sudden wind direction change",
@@ -1685,7 +1849,8 @@ def check_wind(series_speed: pd.Series, series_dir: pd.Series,
 
 
 def check_rainfall(series: pd.Series, station_id: str, maint_entries: list,
-                   nearby_series: dict = None):
+                   nearby_series: dict = None,
+                   interval_min: Optional[int] = None):
     """
     Rainfall channel checks.
     nearby_series: dict of {station_id: pd.Series} for nearby station context (optional).
@@ -1697,7 +1862,7 @@ def check_rainfall(series: pd.Series, station_id: str, maint_entries: list,
     neg = series[series < 0]
     if not neg.empty:
         idx = neg.index.tolist()
-        runs = _group_consecutive_timestamps(idx)
+        runs = _group_consecutive_timestamps(idx, interval_min)
         for start, end, count in runs:
             add_flag(station_id, "rain_mm", start, end,
                      "Negative rainfall",
@@ -1727,7 +1892,7 @@ def check_rainfall(series: pd.Series, station_id: str, maint_entries: list,
             suspect = valid[valid > upper_fence]
             if not suspect.empty:
                 idx = suspect.index.tolist()
-                runs = _group_consecutive_timestamps(idx)
+                runs = _group_consecutive_timestamps(idx, interval_min)
                 for start, end, count in runs:
                     # Nearby station context if available
                     nearby_note = ""
@@ -1760,6 +1925,7 @@ def check_ghi(
     lat: float,
     lon: float,
     maint_entries: list,
+    interval_min: Optional[int],
 ):
     """
     Global Horizontal Irradiance checks.
@@ -1775,7 +1941,7 @@ def check_ghi(
     neg = series[series < GHI_MIN]
     if not neg.empty:
         idx = neg.index.tolist()
-        runs = _group_consecutive_timestamps(idx)
+        runs = _group_consecutive_timestamps(idx, interval_min)
         for start, end, count in runs:
             add_flag(station_id, "ghi_wm2", start, end,
                      "Negative GHI",
@@ -1805,7 +1971,7 @@ def check_ghi(
 
     if nighttime_nonzero:
         idx = nighttime_nonzero
-        runs = _group_consecutive_timestamps(idx)
+        runs = _group_consecutive_timestamps(idx, interval_min)
         for start, end, count in runs:
             avg_val = valid.loc[start:end].mean()
             add_flag(station_id, "ghi_wm2", start, end,
@@ -1820,19 +1986,19 @@ def check_ghi(
     daytime_vals = [(ts, val) for ts, val in valid.items()
                     if elev_map.get(ts, -90) > 0]
 
-    if daytime_vals:
+    if daytime_vals and interval_min is not None and interval_min > 0:
         daytime_series = pd.Series(
             [v for _, v in daytime_vals],
             index=[ts for ts, _ in daytime_vals]
         )
-        runs = _find_constant_runs(daytime_series, CONSTANT_RUN_RECORDS)
+        runs = _find_constant_runs(daytime_series, interval_min)
         for start, end, val, count in runs:
-            duration_min = count * 10
+            duration_min = count * interval_min
             add_flag(station_id, "ghi_wm2", start, end,
                      f"Constant daytime GHI {val:.0f} W/m² for {duration_min} min",
                      "keep",
                      f"GHI remained exactly {val:.0f} W/m² for {count} daytime records "
-                     f"({duration_min} min). May indicate sensor saturation or logger issue. Retained.")
+                     f"({duration_min} min at {interval_min}-min interval). May indicate sensor saturation or logger issue. Retained.")
 
     # --- Station-specific outliers during daytime ---
     if len(daytime_vals) >= 20:
@@ -1844,7 +2010,7 @@ def check_ghi(
         outliers = daytime_series2[daytime_series2 > upper_fence]
         if not outliers.empty:
             idx = outliers.index.tolist()
-            runs = _group_consecutive_timestamps(idx)
+            runs = _group_consecutive_timestamps(idx, interval_min)
             for start, end, count in runs:
                 add_flag(station_id, "ghi_wm2", start, end,
                          "Station-specific GHI outlier (daytime)",
@@ -1858,24 +2024,33 @@ def check_ghi(
 # HELPER: GROUP CONSECUTIVE TIMESTAMPS
 # ---------------------------------------------------------------------------
 
-def _group_consecutive_timestamps(ts_list: list, interval_min: int = 10) -> list:
+def _group_consecutive_timestamps(ts_list: list, interval_min: Optional[int]) -> list:
     """
     Group a list of sorted datetime timestamps into contiguous runs
-    (consecutive means the gap is <= interval_min minutes).
+    (consecutive means the gap is <= interval_min + 0.5 minutes).
+
+    If interval_min is None or non-positive, do not assume a default interval:
+    preserve each timestamp as an individual 1-record entry so separate periods
+    are never merged incorrectly.
+
     Returns list of (start_ts, end_ts, count).
     """
     if not ts_list:
         return []
 
     ts_list = sorted(ts_list)
+    if interval_min is None or interval_min <= 0:
+        return [(ts, ts, 1) for ts in ts_list]
+
+    max_gap_min = interval_min + 0.5  # allow half-minute rounding tolerance
     runs = []
     run_start = ts_list[0]
     run_end = ts_list[0]
     count = 1
 
     for i in range(1, len(ts_list)):
-        gap = (ts_list[i] - ts_list[i - 1]).total_seconds() / 60
-        if gap <= interval_min + 0.5:  # allow half-minute rounding tolerance
+        gap = (ts_list[i] - ts_list[i - 1]).total_seconds() / 60.0
+        if gap <= max_gap_min:
             run_end = ts_list[i]
             count += 1
         else:
@@ -1930,6 +2105,7 @@ def determine_pack_period(meta_df: pd.DataFrame, all_weather_dfs: dict):
     """
     Determine the overall start and end of the data pack period.
     Uses the earliest and latest actual timestamps found across all stations.
+    Returns (None, None) if no valid timestamps are available.
     """
     pack_start = None
     pack_end = None
@@ -1944,10 +2120,6 @@ def determine_pack_period(meta_df: pd.DataFrame, all_weather_dfs: dict):
                 pack_start = s
             if pack_end is None or e > pack_end:
                 pack_end = e
-    if pack_start is None:
-        pack_start = datetime(2025, 3, 1)
-    if pack_end is None:
-        pack_end = datetime(2025, 4, 11, 23, 50)
     return pack_start, pack_end
 
 
@@ -1964,28 +2136,29 @@ def run_checker(pack_path: str):
         log.error(f"Data pack path does not exist or is not a directory: {pack_path}")
         sys.exit(1)
 
-    # --- File discovery ---
-    files = discover_files(pack_path)
+    # --- First pass: locate anchor files only (no station_ids yet) ---
+    # We need stations_csv path before we can load metadata and know the IDs.
+    anchor_pass = discover_files(pack_path, station_ids=None)
 
-    if files["readme"] is None:
+    if anchor_pass["readme"] is None:
         add_flag("all", "metadata", None, None,
                  "README.md not found",
                  "keep",
                  "The README file is missing from the data pack; provenance and documentation are unavailable.")
     else:
-        log.info(f"README found: {files['readme']}")
+        log.info(f"README found: {anchor_pass['readme']}")
 
-    if files["maintenance_log"] is None:
+    if anchor_pass["maintenance_log"] is None:
         add_flag("all", "metadata", None, None,
                  "maintenance_log.md not found",
                  "keep",
                  "The maintenance log is missing; maintenance context cannot be used in checks.")
         maint_entries = []
     else:
-        maint_entries = parse_maintenance_log(files["maintenance_log"])
+        maint_entries = parse_maintenance_log(anchor_pass["maintenance_log"])
         log.info(f"Maintenance log: {len(maint_entries)} entries parsed")
 
-    if files["stations_csv"] is None:
+    if anchor_pass["stations_csv"] is None:
         log.error("No stations.csv found. Cannot proceed.")
         add_flag("all", "metadata", None, None,
                  "stations.csv not found",
@@ -1995,14 +2168,34 @@ def run_checker(pack_path: str):
         return
 
     # --- Metadata loading ---
-    meta_df = load_station_metadata(files["stations_csv"])
+    meta_df = load_station_metadata(anchor_pass["stations_csv"])
     if meta_df is None:
         log.error("Could not load station metadata. Exiting.")
         export_flags("flags.csv")
         return
 
+    # Guard: station_id column is required for all file-matching and processing.
+    # load_station_metadata() already added a flag for the missing column; here we
+    # stop cleanly so we never hit a KeyError on meta_df["station_id"].
+    if "station_id" not in meta_df.columns:
+        log.error(
+            "stations.csv is missing the 'station_id' column; "
+            "station-level processing cannot continue."
+        )
+        export_flags("flags.csv")
+        sys.exit(1)
+
     station_ids = meta_df["station_id"].tolist()
     log.info(f"Stations discovered: {station_ids}")
+
+    # --- Second pass: metadata-aware file discovery ---
+    # Now that we know the canonical station IDs, discover data and GPS files
+    # matching them. Unexpected and unsupported files are also detected here.
+    files = discover_files(pack_path, station_ids=station_ids)
+    # Carry over anchor file paths from first pass
+    files["stations_csv"] = anchor_pass["stations_csv"]
+    files["readme"] = anchor_pass["readme"]
+    files["maintenance_log"] = anchor_pass["maintenance_log"]
 
     # Report unexpected files
     if files["unexpected_files"]:
@@ -2067,7 +2260,13 @@ def run_checker(pack_path: str):
         temp_dfs[sid] = df
 
     pack_start, pack_end = determine_pack_period(meta_df, temp_dfs)
-    log.info(f"Pack period: {pack_start} → {pack_end}")
+    if pack_start is None or pack_end is None:
+        log.warning(
+            "Pack period could not be determined (no valid timestamps found across stations); "
+            "coverage-boundary checks will be skipped."
+        )
+    else:
+        log.info(f"Pack period: {pack_start} → {pack_end}")
 
     # --- Per-station checks ---
     station_dfs = {}  # will hold timestamp-enriched dfs for cross-station use
@@ -2107,8 +2306,8 @@ def _check_one_station(
     meta_df: pd.DataFrame,
     maint_entries: list,
     files: dict,
-    pack_start: datetime,
-    pack_end: datetime,
+    pack_start: Optional[datetime],
+    pack_end: Optional[datetime],
     station_dfs: dict,
 ):
     """
@@ -2135,11 +2334,30 @@ def _check_one_station(
     except (ValueError, KeyError):
         installed = None
 
-    try:
-        logger_interval_min = int(float(str(meta_row["logger_interval_min"]).strip()))
-    except (ValueError, KeyError):
-        logger_interval_min = 10  # default
-        log.warning(f"{sid}: logger_interval_min missing, defaulting to 10")
+    raw_interval = str(meta_row.get("logger_interval_min", "")).strip()
+    logger_interval_min = _parse_logger_interval(raw_interval)
+    if logger_interval_min is None:
+        log.warning(
+            f"{sid}: logger_interval_min is invalid ({raw_interval!r}); "
+            "interval-dependent checks skipped."
+        )
+        # Avoid duplicate metadata flag if load_station_metadata() already raised one
+        already_flagged = any(
+            f["station_id"] == sid
+            and f["channel"] == "metadata"
+            and f["issue"] == "Logger interval missing or invalid"
+            for f in _flags
+        )
+        if not already_flagged:
+            add_flag(
+                sid, "metadata", None, None,
+                "Logger interval missing or invalid",
+                "keep",
+                f"logger_interval_min value '{raw_interval}' is missing, non-numeric, "
+                "non-finite, fractional, or non-positive; interval-dependent checks "
+                "(missing intervals, coverage, constant runs, and single-interval "
+                "temperature jumps) cannot be performed."
+            )
 
     # Timezone
     tz = None
@@ -2190,7 +2408,7 @@ def _check_one_station(
                  "exclude",
                  "All temperature values are missing or non-numeric.")
     else:
-        check_temperature(channels["temp_c"], sid, sid_maint)
+        check_temperature(channels["temp_c"], sid, sid_maint, logger_interval_min)
 
     if channels["rh_pct"].empty:
         add_flag(sid, "rh_pct", None, None,
@@ -2198,7 +2416,7 @@ def _check_one_station(
                  "exclude",
                  "All humidity values are missing or non-numeric.")
     else:
-        check_humidity(channels["rh_pct"], sid, sid_maint)
+        check_humidity(channels["rh_pct"], sid, sid_maint, logger_interval_min)
 
     if channels["pressure_hpa"].empty:
         add_flag(sid, "pressure_hpa", None, None,
@@ -2206,11 +2424,11 @@ def _check_one_station(
                  "exclude",
                  "All pressure values are missing or non-numeric.")
     else:
-        check_pressure(channels["pressure_hpa"], sid, elevation_m, sid_maint)
+        check_pressure(channels["pressure_hpa"], sid, elevation_m, sid_maint, logger_interval_min)
 
-    check_wind(channels["wind_kmh"], channels["wind_dir_deg"], sid, sid_maint)
+    check_wind(channels["wind_kmh"], channels["wind_dir_deg"], sid, sid_maint, logger_interval_min)
 
-    check_rainfall(channels["rain_mm"], sid, sid_maint)
+    check_rainfall(channels["rain_mm"], sid, sid_maint, interval_min=logger_interval_min)
 
     if lat is None or lon is None:
         add_flag(sid, "ghi_wm2", None, None,
@@ -2218,7 +2436,7 @@ def _check_one_station(
                  "keep",
                  "Station coordinates are missing; solar elevation cannot be calculated.")
     else:
-        check_ghi(channels["ghi_wm2"], sid, lat, lon, sid_maint)
+        check_ghi(channels["ghi_wm2"], sid, lat, lon, sid_maint, logger_interval_min)
 
 
 # ---------------------------------------------------------------------------
