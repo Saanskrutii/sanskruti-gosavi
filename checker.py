@@ -79,6 +79,7 @@ GHI_MIN = 0.0               # GHI below zero is physically impossible (sensors c
 GHI_NIGHTTIME_ELEV = -6.0   # degrees — solar elevation below this → true night
 GHI_TWILIGHT_ELEV = 0.0     # degrees — transition zone
 GHI_NIGHTTIME_TOLERANCE = 5.0  # W/m² — small tolerance for near-zero sensor noise at night
+GHI_NIGHTTIME_SUBSTANTIAL = 25.0  # W/m² — above this at night is a substantial anomaly
 CLOCK_OFFSET_THRESHOLD_S = 60   # seconds — initial GPS clock screening threshold
 
 CONSTANT_RUN_MINUTES = 90   # minutes — flag if a channel is stuck for >= this duration
@@ -746,6 +747,7 @@ def check_timestamps(
     pack_start: Optional[datetime],
     pack_end: Optional[datetime],
     installed: Optional[datetime],
+    gps_clock_info: Optional[dict] = None,
 ) -> pd.DataFrame:
     """
     Perform all timestamp checks on a weather DataFrame.
@@ -819,6 +821,10 @@ def check_timestamps(
     # Sort for gap/duplicate analysis (we keep original df unsorted)
     sorted_valid = valid.sort_values("ts").copy()
 
+    # Track timestamps excluded as conflicting duplicates so channel checks
+    # do not generate secondary anomaly flags on ambiguous overlap rows.
+    df["conflicting_dup"] = False
+
     # --- C. Duplicate timestamps ---
     dup_mask = sorted_valid.duplicated(subset=["ts"], keep=False)
     if dup_mask.any():
@@ -848,6 +854,8 @@ def check_timestamps(
                      "One copy can be retained deterministically; duplicates should be dropped.")
 
         if conflicting_starts:
+            conflicting_set = set(conflicting_starts)
+            df["conflicting_dup"] = df["ts"].isin(conflicting_set)
             ts_start = min(conflicting_starts)
             ts_end = max(conflicting_ends)
             add_flag(station_id, "timestamp_utc",
@@ -978,15 +986,38 @@ def check_timestamps(
                  f"({n_missing} expected intervals absent).")
 
     # End coverage
-    if actual_end < pack_end - interval:
-        n_missing = int((pack_end - actual_end).total_seconds() / 60 / logger_interval_min)
-        add_flag(station_id, "timestamp_utc",
-                 actual_end + interval, pack_end,
-                 f"Missing records at end ({n_missing} interval(s))",
-                 "keep",
-                 f"Station data ends at {actual_end.strftime('%Y-%m-%d %H:%M')} UTC "
-                 f"but the pack runs to {pack_end.strftime('%Y-%m-%d %H:%M')} UTC "
-                 f"({n_missing} expected intervals absent after last record).")
+    # If the station has a confirmed GPS clock jump, evaluate end coverage using
+    # the GPS-adjusted working timestamp (without altering original timestamps).
+    effective_end = actual_end
+    unreliable_jump_at_end = False
+    if gps_clock_info and gps_clock_info.get("jump_detected"):
+        jump_dt = gps_clock_info.get("jump_dt")
+        post_offset_s = gps_clock_info.get("post_jump_offset_s")
+        reliable = gps_clock_info.get("reliable_correction", False)
+        if jump_dt is not None and actual_end >= jump_dt:
+            if reliable and post_offset_s is not None:
+                effective_end = actual_end - timedelta(seconds=round(post_offset_s))
+            else:
+                unreliable_jump_at_end = True
+
+    if effective_end < pack_end - interval:
+        if unreliable_jump_at_end:
+            add_flag(station_id, "timestamp_utc",
+                     actual_end + interval, pack_end,
+                     "End-of-period coverage uncertain due to uncorrectable GPS clock jump",
+                     "keep",
+                     f"Station logger timestamps end at {actual_end.strftime('%Y-%m-%d %H:%M')} UTC "
+                     f"(pack runs to {pack_end.strftime('%Y-%m-%d %H:%M')} UTC), after a GPS clock jump "
+                     "without a consistent post-jump offset; end coverage cannot be reliably confirmed.")
+        else:
+            n_missing = int((pack_end - effective_end).total_seconds() / 60 / logger_interval_min)
+            add_flag(station_id, "timestamp_utc",
+                     effective_end + interval, pack_end,
+                     f"Missing records at end ({n_missing} interval(s))",
+                     "keep",
+                     f"Station data ends at {effective_end.strftime('%Y-%m-%d %H:%M')} UTC "
+                     f"but the pack runs to {pack_end.strftime('%Y-%m-%d %H:%M')} UTC "
+                     f"({n_missing} expected intervals absent after last record).")
 
     return df
 
@@ -1020,7 +1051,7 @@ def check_gps(
                  "GPS NMEA file not found",
                  "keep",
                  f"No NMEA file was found for {station_id}; GPS clock and position checks cannot be performed.")
-        return
+        return None
 
     # Maximum distance (km) before flagging a position discrepancy.
     # We use 1 km as a reasonable threshold for a fixed station.
@@ -1036,7 +1067,7 @@ def check_gps(
                  "GPS file unreadable",
                  "keep",
                  f"Could not read NMEA file for {station_id}: {e}")
-        return
+        return None
 
     malformed_count = 0
     invalid_fix_count = 0
@@ -1168,13 +1199,18 @@ def check_gps(
         median_lon = np.median(lons)
         dist_km = haversine_km(reg_lat, reg_lon, median_lat, median_lon)
         if dist_km > MAX_POSITION_KM:
+            # Format coordinates with correct N/S and E/W direction labels
+            gps_lat_str = f"{abs(median_lat):.4f}°{'N' if median_lat >= 0 else 'S'}"
+            gps_lon_str = f"{abs(median_lon):.4f}°{'E' if median_lon >= 0 else 'W'}"
+            reg_lat_str = f"{abs(reg_lat):.4f}°{'N' if reg_lat >= 0 else 'S'}"
+            reg_lon_str = f"{abs(reg_lon):.4f}°{'E' if reg_lon >= 0 else 'W'}"
             add_flag(station_id, "metadata",
                      positions[0][0], positions[-1][0],
                      f"GPS position {dist_km:.2f} km from registered location",
                      "keep",
-                     f"The median GPS position ({median_lat:.4f}°N, {median_lon:.4f}°E) "
+                     f"The median GPS position ({gps_lat_str}, {gps_lon_str}) "
                      f"is {dist_km:.2f} km from the registered station coordinates "
-                     f"({reg_lat}°N, {reg_lon}°E). "
+                     f"({reg_lat_str}, {reg_lon_str}). "
                      "This could reflect incorrect metadata, GPS bias or a configuration error; "
                      "retained pending investigation.")
 
@@ -1199,12 +1235,23 @@ def check_gps(
                      "keep",
                      "No valid RMC sentences with parseable date/time were found; "
                      "logger clock accuracy cannot be assessed.")
-        return
+        return None
 
+    # Keep offsets_seconds in NMEA file recording order so backward clock jumps
+    # (which repeat earlier logger timestamps) are not scrambled by sorting.
     offset_vals = [o for _, o in offsets_seconds]
     abs_offsets = [abs(o) for o in offset_vals]
     max_abs = max(abs_offsets)
     median_abs = np.median(abs_offsets)
+
+    clock_info = {
+        "jump_detected": False,
+        "backward_jump": False,
+        "prev_jump_dt": None,
+        "jump_dt": None,
+        "post_jump_offset_s": None,
+        "reliable_correction": False,
+    }
 
     # Determine if the offset is consistent, drifting, or jumping
     if max_abs <= CLOCK_OFFSET_THRESHOLD_S:
@@ -1216,22 +1263,72 @@ def check_gps(
         first_dt = large_offsets[0][0]
         last_dt = large_offsets[-1][0]
 
-        # Classify: consistent vs drift vs jump
-        # Simple linear regression on offset over time
-        times_s = [(dt - offsets_seconds[0][0]).total_seconds() for dt, _ in offsets_seconds]
-        offsets_arr = np.array(offset_vals)
-        if len(times_s) > 2:
-            slope = np.polyfit(times_s, offsets_arr, 1)[0]  # seconds of drift per second
-            slope_per_hour = slope * 3600
-        else:
-            slope_per_hour = 0.0
+        # Classify the offset pattern:
+        #  1. Sudden jump  — a large abrupt change in offset between consecutive readings
+        #  2. Consistent   — all offsets have the same sign and are similar in magnitude
+        #  3. Gradual drift — a linear trend of > 1 s/hour across the whole dataset
+        #  4. Irregular    — none of the above
 
-        if abs(slope_per_hour) > 1.0:
-            pattern = f"gradual drift (~{slope_per_hour:+.1f} s/hour)"
-        elif len(set(o > 0 for o in offset_vals)) == 1:
-            pattern = "consistent systematic offset"
+        # Step 1: check for a sudden jump (abrupt change between successive readings).
+        # We consider a jump "sudden" when the change in offset between adjacent GPS
+        # readings is at least half the maximum observed offset.  This catches a
+        # six-hour clock jump (e.g. UTC vs local-time confusion) that a linear fit
+        # would mis-classify as "gradual drift" because the slope looks large.
+        sudden_jump_threshold = max(60.0, 0.5 * max_abs)
+        jump_detected = False
+        jump_idx = None
+        prev_jump_dt = None
+        jump_dt = None
+        jump_delta = 0.0
+        for k in range(1, len(offsets_seconds)):
+            prev_dt, prev_o = offsets_seconds[k - 1]
+            curr_dt, curr_o = offsets_seconds[k]
+            if abs(curr_o - prev_o) >= sudden_jump_threshold:
+                jump_idx = k
+                prev_jump_dt = prev_dt
+                jump_dt = curr_dt
+                jump_delta = curr_o - prev_o
+                jump_detected = True
+                break
+
+        if jump_detected:
+            pattern = (
+                f"sudden offset jump (~{jump_delta:+.0f} s at "
+                f"{jump_dt.strftime('%Y-%m-%d %H:%M')})"
+            )
+            post_offsets = [o for _, o in offsets_seconds[jump_idx:]]
+            if post_offsets:
+                post_median = float(np.median(post_offsets))
+                post_iqr = (
+                    float(np.percentile(post_offsets, 75) - np.percentile(post_offsets, 25))
+                    if len(post_offsets) >= 2 else 0.0
+                )
+                reliable = abs(post_median) > CLOCK_OFFSET_THRESHOLD_S and post_iqr <= 120.0
+                clock_info = {
+                    "jump_detected": True,
+                    "backward_jump": jump_dt < prev_jump_dt,
+                    "prev_jump_dt": prev_jump_dt,
+                    "jump_dt": jump_dt,
+                    "post_jump_offset_s": post_median if reliable else None,
+                    "reliable_correction": reliable,
+                }
         else:
-            pattern = "irregular offset pattern"
+            # Step 2: linear regression for gradual drift
+            times_s = [(dt - offsets_seconds[0][0]).total_seconds()
+                       for dt, _ in offsets_seconds]
+            offsets_arr = np.array(offset_vals)
+            if len(times_s) > 2:
+                slope = np.polyfit(times_s, offsets_arr, 1)[0]
+                slope_per_hour = slope * 3600
+            else:
+                slope_per_hour = 0.0
+
+            if abs(slope_per_hour) > 1.0:
+                pattern = f"gradual drift (~{slope_per_hour:+.1f} s/hour)"
+            elif len(set(o > 0 for o in offset_vals)) == 1:
+                pattern = "consistent systematic offset"
+            else:
+                pattern = "irregular offset pattern"
 
         add_flag(station_id, "metadata",
                  first_dt, last_dt,
@@ -1243,10 +1340,70 @@ def check_gps(
                  "This is a screening flag; a small offset may not affect data quality, "
                  "but a large or growing offset could affect timestamp accuracy.")
 
+    return clock_info
+
 
 # ---------------------------------------------------------------------------
 # CHANNEL CHECKS — SHARED HELPERS
 # ---------------------------------------------------------------------------
+
+def _check_missing_nonnumeric(df_sorted: pd.DataFrame, col: str,
+                               station_id: str,
+                               interval_min: Optional[int]) -> None:
+    """
+    Detect missing and non-numeric values in a weather channel and add flags.
+
+    - Missing (NaN after coercion): flagged with action='keep'.
+      Original data may simply lack a reading; not necessarily invalid.
+    - Non-numeric (a value present but not parseable as a number): flagged
+      with action='exclude' because it cannot be interpreted as a measurement.
+
+    Consecutive affected timestamps are grouped into single flags.
+    Zero values are treated as valid measurements and are never flagged here.
+    """
+    if col not in df_sorted.columns:
+        return
+
+    # We work on rows that have a valid timestamp (ts)
+    work = df_sorted[df_sorted["ts"].notna()][["ts", col]].copy()
+    if work.empty:
+        return
+
+    raw = work[col]  # original string values (df loaded with dtype=str)
+
+    # Classify each row
+    is_missing = raw.isna() | (raw.astype(str).str.strip() == "")
+    numeric_coerced = pd.to_numeric(raw, errors="coerce")
+    # Non-numeric: not missing but coercion still produced NaN
+    is_nonnumeric = (~is_missing) & numeric_coerced.isna()
+
+    # --- Missing values ---
+    missing_ts = work.loc[is_missing, "ts"].tolist()
+    if missing_ts:
+        runs = _group_consecutive_timestamps(missing_ts, interval_min)
+        for start, end, count in runs:
+            add_flag(station_id, col, start, end,
+                     f"Missing {col} reading(s)",
+                     "keep",
+                     f"{count} record(s) have no {col} value in the period "
+                     f"{start.strftime('%Y-%m-%d %H:%M')}–"
+                     f"{end.strftime('%Y-%m-%d %H:%M')}. "
+                     "Retained; absence of data does not imply the original reading was invalid.")
+
+    # --- Non-numeric values ---
+    nonnumeric_ts = work.loc[is_nonnumeric, "ts"].tolist()
+    if nonnumeric_ts:
+        # Collect a sample of the bad values for the note
+        sample_vals = raw[is_nonnumeric].dropna().unique().tolist()[:5]
+        runs = _group_consecutive_timestamps(nonnumeric_ts, interval_min)
+        for start, end, count in runs:
+            add_flag(station_id, col, start, end,
+                     f"Non-numeric {col} reading(s)",
+                     "exclude",
+                     f"{count} record(s) contain a value that cannot be interpreted as a "
+                     f"number for {col} (examples: {sample_vals}). "
+                     "These cannot represent a valid measurement; excluded.")
+
 
 def _get_sorted_valid_channel(df: pd.DataFrame, col: str, station_id: str):
     """
@@ -1480,10 +1637,13 @@ def check_temperature(
                      f"{maint_note} Retained pending further investigation.")
 
     # --- Sudden large changes ---
-    # Compare each value to the previous one; flag single-step jumps
-    if interval_min is not None and interval_min > 0 and len(series) >= 10:
-        vals = series.values
-        idx_list = series.index.tolist()
+    # Compare each value to the previous one; flag single-step jumps.
+    # Evaluate on valid_range (excluding physically impossible readings) so that
+    # already-excluded readings (e.g. 85°C) do not receive a contradictory 'keep'
+    # sudden-change flag on entry or return.
+    if interval_min is not None and interval_min > 0 and len(valid_range) >= 10:
+        vals = valid_range.values
+        idx_list = valid_range.index.tolist()
         diffs_abs = [abs(float(vals[i]) - float(vals[i-1])) for i in range(1, len(vals))]
 
         # Adaptive threshold: at least 5°C, or 5× IQR of all step sizes
@@ -1926,6 +2086,8 @@ def check_ghi(
     lon: float,
     maint_entries: list,
     interval_min: Optional[int],
+    gps_clock_info: Optional[dict] = None,
+    raw_ghi_df: Optional[pd.DataFrame] = None,
 ):
     """
     Global Horizontal Irradiance checks.
@@ -1953,37 +2115,228 @@ def check_ghi(
     if valid.empty:
         return
 
-    # Pre-compute solar elevation for all valid timestamps (vectorised)
+    # Account for any GPS-detected clock jump before computing solar elevation,
+    # without modifying original timestamps in the data or output flags.
     timestamps = valid.index.tolist()
-    elevations = solar_elevation_vectorised(timestamps, lat, lon)
+    solar_valid = valid
+    solar_timestamps = timestamps
 
-    # Build a dict: ts -> elevation
+    if gps_clock_info and gps_clock_info.get("jump_detected"):
+        backward_jump = gps_clock_info.get("backward_jump", False)
+        prev_jump_dt = gps_clock_info.get("prev_jump_dt")
+        jump_dt = gps_clock_info.get("jump_dt")
+        post_offset_s = gps_clock_info.get("post_jump_offset_s")
+        reliable = gps_clock_info.get("reliable_correction", False)
+
+        if backward_jump:
+            # Backward clock jump creates overlapping logger timestamps.
+            # Try to separate pre-jump and post-jump rows using original file order.
+            split_pos = None
+            if raw_ghi_df is not None and not raw_ghi_df.empty and "ts" in raw_ghi_df.columns:
+                raw_ts_list = raw_ghi_df["ts"].tolist()
+                for idx_r in range(1, len(raw_ts_list)):
+                    t_prev = raw_ts_list[idx_r - 1]
+                    t_curr = raw_ts_list[idx_r]
+                    if pd.notna(t_prev) and pd.notna(t_curr) and t_curr < t_prev:
+                        # Confirm this backward step is near the GPS-detected jump
+                        if prev_jump_dt is None or abs((t_prev - prev_jump_dt).total_seconds()) <= 7200:
+                            split_pos = idx_r
+                            break
+
+            if split_pos is not None and reliable and post_offset_s is not None:
+                shift_s = round(post_offset_s)
+                pre_raw = raw_ghi_df.iloc[:split_pos].copy()
+                post_raw = raw_ghi_df.iloc[split_pos:].copy()
+                pre_raw["val"] = pd.to_numeric(pre_raw["ghi_wm2"], errors="coerce")
+                post_raw["val"] = pd.to_numeric(post_raw["ghi_wm2"], errors="coerce")
+                pre_raw = pre_raw[pre_raw["ts"].notna() & (pre_raw["val"] >= 0)]
+                post_raw = post_raw[post_raw["ts"].notna() & (post_raw["val"] >= 0)]
+
+                overlap_ts = set(pre_raw["ts"]).intersection(set(post_raw["ts"]))
+                if overlap_ts:
+                    # Check overlapping pre-jump and post-jump rows separately with their
+                    # respective working timestamps, and remove them from the deduplicated
+                    # `solar_valid` series so both rows are never conflated.
+                    for sub_df, sub_shift in ((pre_raw, 0), (post_raw, shift_s)):
+                        sub_ov = sub_df[sub_df["ts"].isin(overlap_ts)]
+                        if sub_ov.empty:
+                            continue
+                        ov_orig_ts = sub_ov["ts"].tolist()
+                        ov_work_ts = [
+                            t - timedelta(seconds=sub_shift) if sub_shift else t
+                            for t in ov_orig_ts
+                        ]
+                        ov_elevs = solar_elevation_vectorised(ov_work_ts, lat, lon)
+                        for orig_t, val_v, el in zip(ov_orig_ts, sub_ov["val"].tolist(), ov_elevs):
+                            if val_v > GHI_NIGHTTIME_TOLERANCE and el < GHI_NIGHTTIME_ELEV:
+                                action_v = "exclude" if val_v > GHI_NIGHTTIME_SUBSTANTIAL else "keep"
+                                issue_v = (
+                                    f"Substantial GHI (> {GHI_NIGHTTIME_SUBSTANTIAL:.0f} W/m²) during astronomical night"
+                                    if val_v > GHI_NIGHTTIME_SUBSTANTIAL
+                                    else f"Low-level GHI (> {GHI_NIGHTTIME_TOLERANCE} W/m²) during astronomical night"
+                                )
+                                add_flag(
+                                    station_id, "ghi_wm2", orig_t, orig_t, issue_v, action_v,
+                                    f"1 record shows GHI={val_v:.0f} W/m² when solar elevation is "
+                                    f"{el:.1f}° (< {GHI_NIGHTTIME_ELEV}°, astronomical night)."
+                                )
+
+                    solar_valid = valid[~valid.index.isin(overlap_ts)]
+                    timestamps = solar_valid.index.tolist()
+                    solar_timestamps = [
+                        ts - timedelta(seconds=shift_s) if ts > max(overlap_ts) else ts
+                        for ts in timestamps
+                    ]
+                else:
+                    solar_timestamps = [
+                        ts - timedelta(seconds=shift_s) if (jump_dt and ts >= jump_dt) else ts
+                        for ts in timestamps
+                    ]
+
+                post_ts_all = post_raw["ts"].tolist()
+                if post_ts_all:
+                    add_flag(
+                        station_id, "ghi_wm2", min(post_ts_all), max(post_ts_all),
+                        "Solar checks used GPS-adjusted working timestamps after clock jump",
+                        "keep",
+                        f"A backward GPS-detected clock jump occurred around "
+                        f"{jump_dt.strftime('%Y-%m-%d %H:%M')} (post-jump logger offset: "
+                        f"{post_offset_s:+.0f} s). Overlapping pre-jump and post-jump rows were "
+                        "distinguished by file sequence and evaluated with working timestamps "
+                        f"shifted by {-shift_s:+.0f} s for post-jump records; original timestamps "
+                        "are preserved."
+                    )
+            elif reliable and post_offset_s is not None and prev_jump_dt is not None and not any(
+                (jump_dt <= t <= prev_jump_dt) for t in timestamps
+            ):
+                # Overlapping conflicting-duplicate timestamps were already excluded
+                # upstream, so all remaining records after prev_jump_dt are unambiguously
+                # post-jump and can be shifted cleanly.
+                shift_s = round(post_offset_s)
+                post_ts_all = [ts for ts in timestamps if ts > prev_jump_dt]
+                solar_timestamps = [
+                    ts - timedelta(seconds=shift_s) if ts > prev_jump_dt else ts
+                    for ts in timestamps
+                ]
+                if post_ts_all:
+                    add_flag(
+                        station_id, "ghi_wm2", min(post_ts_all), max(post_ts_all),
+                        "Solar checks used GPS-adjusted working timestamps after clock jump",
+                        "keep",
+                        f"A backward GPS-detected clock jump occurred around "
+                        f"{jump_dt.strftime('%Y-%m-%d %H:%M')} (post-jump logger offset: "
+                        f"{post_offset_s:+.0f} s). Conflicting overlap rows were excluded upstream; "
+                        f"post-jump records after {prev_jump_dt.strftime('%Y-%m-%d %H:%M')} were "
+                        f"evaluated with working timestamps shifted by {-shift_s:+.0f} s; original "
+                        "timestamps are preserved."
+                    )
+            else:
+                # Cannot reliably distinguish overlapping records — skip ambiguous overlap
+                ov_lo = min(jump_dt, prev_jump_dt) if (jump_dt and prev_jump_dt) else jump_dt
+                ov_hi = max(jump_dt, prev_jump_dt) if (jump_dt and prev_jump_dt) else prev_jump_dt
+                if ov_lo is not None and ov_hi is not None:
+                    solar_valid = valid[(valid.index < ov_lo) | (valid.index > ov_hi)]
+                    timestamps = solar_valid.index.tolist()
+                    solar_timestamps = timestamps
+                    add_flag(
+                        station_id, "ghi_wm2", ov_lo, ov_hi,
+                        "Solar checks uncertain due to overlapping timestamps after clock jump",
+                        "keep",
+                        f"A backward GPS-detected clock jump created overlapping timestamps "
+                        f"between {ov_lo.strftime('%Y-%m-%d %H:%M')} and "
+                        f"{ov_hi.strftime('%Y-%m-%d %H:%M')} that could not be reliably "
+                        "separated. Solar-elevation checks in this overlap window were skipped "
+                        "for manual review; original timestamps and GHI values are preserved."
+                    )
+        else:
+            affected_ts = [ts for ts in timestamps if ts >= jump_dt] if jump_dt else []
+            if affected_ts:
+                if reliable and post_offset_s is not None:
+                    if prev_jump_dt is not None:
+                        solar_valid = valid[(valid.index <= prev_jump_dt) | (valid.index >= jump_dt)]
+                        timestamps = solar_valid.index.tolist()
+                        affected_ts = [ts for ts in timestamps if ts >= jump_dt]
+
+                    shift_s = round(post_offset_s)
+                    solar_timestamps = [
+                        ts - timedelta(seconds=shift_s) if ts >= jump_dt else ts
+                        for ts in timestamps
+                    ]
+                    add_flag(
+                        station_id, "ghi_wm2", affected_ts[0], affected_ts[-1],
+                        "Solar checks used GPS-adjusted working timestamps after clock jump",
+                        "keep",
+                        f"A GPS-detected clock jump occurred at {jump_dt.strftime('%Y-%m-%d %H:%M')} "
+                        f"(post-jump logger offset: {post_offset_s:+.0f} s). Solar-elevation checks "
+                        f"for {len(affected_ts)} record(s) from {jump_dt.strftime('%Y-%m-%d %H:%M')} "
+                        f"onward were evaluated using working timestamps shifted by {-shift_s:+.0f} s; "
+                        "original timestamps are preserved."
+                    )
+                else:
+                    solar_valid = valid[valid.index < jump_dt]
+                    timestamps = solar_valid.index.tolist()
+                    solar_timestamps = timestamps
+                    add_flag(
+                        station_id, "ghi_wm2", affected_ts[0], affected_ts[-1],
+                        "Solar checks skipped after uncorrectable GPS clock jump",
+                        "keep",
+                        f"A GPS-detected clock jump occurred at {jump_dt.strftime('%Y-%m-%d %H:%M')} "
+                        "without a consistent post-jump offset. Solar-elevation checks for "
+                        f"{len(affected_ts)} record(s) from {jump_dt.strftime('%Y-%m-%d %H:%M')} "
+                        "onward were skipped for manual review; original timestamps and GHI values "
+                        "are preserved."
+                    )
+
+    if solar_valid.empty:
+        return
+
+    # Pre-compute solar elevation for all timestamps (vectorised)
+    elevations = solar_elevation_vectorised(solar_timestamps, lat, lon)
+
+    # Build a dict: original_ts -> elevation
     elev_map = dict(zip(timestamps, elevations))
 
     # --- Solar-position-aware nighttime check ---
-    nighttime_nonzero = []
-    for ts, val in valid.items():
+    nighttime_low = []
+    nighttime_high = []
+    for ts, val in solar_valid.items():
         if val <= GHI_NIGHTTIME_TOLERANCE:
             continue
         elev = elev_map.get(ts, 0.0)
         if elev < GHI_NIGHTTIME_ELEV:
-            nighttime_nonzero.append(ts)
+            if val > GHI_NIGHTTIME_SUBSTANTIAL:
+                nighttime_high.append(ts)
+            else:
+                nighttime_low.append(ts)
 
-    if nighttime_nonzero:
-        idx = nighttime_nonzero
-        runs = _group_consecutive_timestamps(idx, interval_min)
+    if nighttime_low:
+        runs = _group_consecutive_timestamps(nighttime_low, interval_min)
         for start, end, count in runs:
-            avg_val = valid.loc[start:end].mean()
+            avg_val = solar_valid.loc[start:end].mean()
             add_flag(station_id, "ghi_wm2", start, end,
-                     f"GHI > {GHI_NIGHTTIME_TOLERANCE} W/m² during astronomical night",
+                     f"Low-level GHI (> {GHI_NIGHTTIME_TOLERANCE} W/m²) during astronomical night",
+                     "keep",
+                     f"{count} record(s) show low-level GHI between {GHI_NIGHTTIME_TOLERANCE} and "
+                     f"{GHI_NIGHTTIME_SUBSTANTIAL:.0f} W/m² when solar elevation is below "
+                     f"{GHI_NIGHTTIME_ELEV}° (astronomical night). Average: {avg_val:.0f} W/m². "
+                     "Small positive readings may reflect minor pyranometer zero-offset, thermal "
+                     "drift, or twilight/timing uncertainty rather than a sensor fault; retained for review.")
+
+    if nighttime_high:
+        runs = _group_consecutive_timestamps(nighttime_high, interval_min)
+        for start, end, count in runs:
+            avg_val = solar_valid.loc[start:end].mean()
+            add_flag(station_id, "ghi_wm2", start, end,
+                     f"Substantial GHI (> {GHI_NIGHTTIME_SUBSTANTIAL:.0f} W/m²) during astronomical night",
                      "exclude",
-                     f"{count} record(s) show GHI above {GHI_NIGHTTIME_TOLERANCE} W/m² "
+                     f"{count} record(s) show GHI above {GHI_NIGHTTIME_SUBSTANTIAL:.0f} W/m² "
                      f"when solar elevation is below {GHI_NIGHTTIME_ELEV}° "
                      f"(astronomical night). Average: {avg_val:.0f} W/m². "
-                     "Positive irradiance during night is physically impossible (sunlight absent). Excluded.")
+                     "Irradiance of this magnitude during true night cannot be explained by minor "
+                     "sensor zero-offset and indicates a timing or sensor fault; excluded.")
 
     # --- Constant GHI during daytime ---
-    daytime_vals = [(ts, val) for ts, val in valid.items()
+    daytime_vals = [(ts, val) for ts, val in solar_valid.items()
                     if elev_map.get(ts, -90) > 0]
 
     if daytime_vals and interval_min is not None and interval_min > 0:
@@ -2373,18 +2726,10 @@ def _check_one_station(
     # Maintenance entries for this station
     sid_maint = find_maintenance_entries(maint_entries, sid)
 
-    # --- Timestamp checks ---
-    df = check_timestamps(
-        raw_df, sid, logger_interval_min, pack_start, pack_end, installed
-    )
-    station_dfs[sid] = df
-
-    # Build a sorted, timestamp-indexed version for channel checks
-    df_sorted = df[df["ts"].notna()].sort_values("ts").copy()
-
-    # --- GPS checks ---
+    # --- GPS checks (run before timestamp coverage so confirmed clock offsets are available) ---
+    gps_clock_info = None
     if sid in files["gps_files"] and lat is not None and lon is not None:
-        check_gps(
+        gps_clock_info = check_gps(
             files["gps_files"][sid], sid,
             reg_lat=lat, reg_lon=lon, reg_elev=elevation_m,
             tz=tz
@@ -2395,11 +2740,31 @@ def _check_one_station(
                  "keep",
                  f"No NMEA file found for {sid}; GPS checks skipped.")
 
+    # --- Timestamp checks ---
+    df = check_timestamps(
+        raw_df, sid, logger_interval_min, pack_start, pack_end, installed,
+        gps_clock_info=gps_clock_info,
+    )
+    station_dfs[sid] = df
+
+    # Build a sorted, timestamp-indexed version for channel checks, excluding
+    # timestamps already excluded as conflicting duplicates.
+    df_sorted = df[df["ts"].notna()].sort_values("ts").copy()
+    if "conflicting_dup" in df_sorted.columns:
+        df_channel = df_sorted[~df_sorted["conflicting_dup"]].copy()
+    else:
+        df_channel = df_sorted
+
     # --- Weather channel checks ---
-    # Build channel series
+    # First: flag missing and non-numeric readings for every channel.
+    # _get_sorted_valid_channel() silently drops these; this step makes them explicit.
+    for col in [c for c in REQUIRED_WEATHER_COLS if c != "timestamp_utc"]:
+        _check_missing_nonnumeric(df_channel, col, sid, logger_interval_min)
+
+    # Build channel series (valid numeric values only, used for all further checks)
     channels = {}
     for col in [c for c in REQUIRED_WEATHER_COLS if c != "timestamp_utc"]:
-        s = _get_sorted_valid_channel(df_sorted, col, sid)
+        s = _get_sorted_valid_channel(df_channel, col, sid)
         channels[col] = s
 
     if channels["temp_c"].empty:
@@ -2436,7 +2801,16 @@ def _check_one_station(
                  "keep",
                  "Station coordinates are missing; solar elevation cannot be calculated.")
     else:
-        check_ghi(channels["ghi_wm2"], sid, lat, lon, sid_maint, logger_interval_min)
+        raw_ghi_slice = (
+            df.loc[~df["conflicting_dup"], ["ts", "ghi_wm2"]]
+            if ("ghi_wm2" in df.columns and "conflicting_dup" in df.columns)
+            else (df[["ts", "ghi_wm2"]] if "ghi_wm2" in df.columns else None)
+        )
+        check_ghi(
+            channels["ghi_wm2"], sid, lat, lon, sid_maint,
+            logger_interval_min, gps_clock_info=gps_clock_info,
+            raw_ghi_df=raw_ghi_slice,
+        )
 
 
 # ---------------------------------------------------------------------------
